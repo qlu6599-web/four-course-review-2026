@@ -43,6 +43,8 @@ h3 { font-size:1.03rem; }
 .course .button { align-self:flex-start; margin-top:auto; }
 .course-types { margin-bottom:.55rem; }
 .filter { display:flex; gap:.35rem .75rem; align-items:center; flex-wrap:wrap; margin:.6rem 0; }
+.filter #batch-size { width:5.5rem; min-height:44px; padding:.35rem .55rem; border:1px solid #72948a; border-radius:.45rem; }
+.practice-jump { padding-top:.65rem; margin-top:1rem; border-top:1px solid var(--line); }
 select { background:#fff; color:var(--ink); padding:.35rem .6rem; max-width:100%; border:1px solid #72948a; border-radius:.45rem; }
 .types { display:flex; flex-wrap:wrap; gap:.4rem; margin:.45rem 0 .8rem; }
 .types a { border:1px solid var(--line); border-radius:.6rem; padding:.4rem .6rem; min-height:44px; display:inline-flex; align-items:center; gap:.35rem; text-decoration:none; }
@@ -114,7 +116,8 @@ const app = document.querySelector('#app');
 const state = loadState();
 let dataset;
 let byId;
-let attempt = null;
+const pageAttempts = Object.create(null);
+let wrongRun;
 
 function loadState() {
   try {
@@ -210,6 +213,32 @@ function courseSummary(course) {
   return { pool, attempted, typeNames };
 }
 
+function practiceCycle(course) {
+  state.practice ??= {};
+  return state.practice[course] ??= { seen: {}, size: 20 };
+}
+
+function unseenQuestions(pool, cycle) {
+  return pool.filter(q => {
+    const record = state.records[q.id];
+    const done = record?.tries && (!cycle.resetAt || record.updated > cycle.resetAt);
+    return !cycle.seen[q.id] && !done;
+  });
+}
+
+function batchRoute(course, batch, position = batch.position) {
+  return `#batch/${course}/${batch.token}/${position}`;
+}
+
+function startBatch(course, type, size, pool, cycle) {
+  const ids = unseenQuestions(pool, cycle).slice(0, size).map(q => q.id);
+  if (!ids.length) return render();
+  cycle.size = size;
+  cycle.batch = { token: Date.now().toString(36), type, ids, position: 1, attempts: {}, done: false };
+  save();
+  go(batchRoute(course, cycle.batch));
+}
+
 function home() {
   const today = dailyQuestions();
   const done = today.filter(q => state.records[q.id]?.day === localDay()).length;
@@ -234,6 +263,9 @@ function home() {
 function coursePage(course, type) {
   const all = selectQuestions(course, 'all');
   const pool = selectQuestions(course, type);
+  const cycle = practiceCycle(course);
+  const available = unseenQuestions(pool, cycle).length;
+  const active = cycle.batch && !cycle.batch.done ? cycle.batch : null;
   const filters = [['all', '全部题型'], ...Object.entries(types)].filter(([value]) => value === 'all' || all.some(q => q.type === value));
   const links = filters.map(([value, name]) => {
     const link = anchor(`${name} ${selectQuestions(course, value).length}`, `#course/${course}/${value}`);
@@ -251,16 +283,72 @@ function coursePage(course, type) {
     const next = pool.findIndex(q => !state.records[q.id]?.tries);
     jump.value = String(next + 1 || 1);
   }
-  const start = button('开始作答', () => go(`#run/${course}/${type}/${jump.value}`), 'primary');
-  start.disabled = !pool.length;
+  const skip = anchor('跳转原题', `#run/${course}/${type}/${jump.value}`, 'button');
+  jump.addEventListener('change', () => { skip.href = `#run/${course}/${type}/${jump.value}`; });
+  const size = node('input', { id: 'batch-size', type: 'number', min: '1', max: pool.length, step: '1', inputmode: 'numeric' });
+  size.value = String(Math.min(cycle.size, Math.max(1, pool.length)));
+  const availability = paragraph('', 'muted');
+  availability.setAttribute('role', 'status');
+  const start = button(active ? '开始新一组' : '开始作答', () => {
+    if (active && !window.confirm('当前练习组会结束，已经打开的题仍会去重。开始新一组吗？')) return;
+    startBatch(course, type, Number(size.value), pool, cycle);
+  }, active ? '' : 'primary');
+  const reset = button('重新开始', () => {
+    if (!window.confirm(`重置「${courses[course]}」的分组去重记录，并从第一组开始？错题本和累计成绩会保留。`)) return;
+    const newCycle = { seen: {}, size: Number(size.value), resetAt: Date.now() };
+    state.practice[course] = newCycle;
+    startBatch(course, type, newCycle.size, pool, newCycle);
+  });
+  function updateAvailability() {
+    const valid = size.value !== '' && size.validity.valid;
+    const chosen = Number(size.value);
+    start.disabled = !valid || !available;
+    reset.disabled = !valid || !pool.length;
+    const count = available ? `当前题型还有 ${available} 道未练题。` : '当前题型已全部刷过，可以重新开始。';
+    availability.textContent = valid ? count + (available && available < chosen ? ` 本组会练完剩余的 ${available} 题。` : '') : `请输入 1 至 ${pool.length} 之间的整数。`;
+  }
+  const presets = [20, 30, 40, 50].filter(n => n <= pool.length).map(n => button(`${n} 题`, () => {
+    size.value = String(n);
+    updateAvailability();
+  }));
+  size.addEventListener('input', updateAvailability);
+  updateAvailability();
+  const resume = active ? anchor(`继续本组（${active.position} / ${active.ids.length}）`, batchRoute(course, active), 'button primary') : '';
   const courseNote = course === 'se'
     ? paragraph('综合题可在手机上填写关键要素和关系，提交后核对文字要点和参考图。', 'muted') : '';
-  app.replaceChildren(panel(heading(courses[course]), paragraph('选择题型，接着练习未做的题，或从下拉框跳到指定原题。', 'muted'), courseNote,
-    div('types', ...links), div('filter', node('label', { for: 'question-jump' }, '题目'), jump),
-    div('actions', start, anchor('本课程模拟卷', `#exam/${course}/setup`, 'button'))));
+  app.replaceChildren(panel(heading(courses[course]), paragraph('分组练习按课程记住已打开的题，切换题型后也会去重。', 'muted'), courseNote,
+    div('types', ...links), div('filter', node('label', { for: 'batch-size' }, '每组题量'), size, ...presets), availability,
+    div('actions', resume, start, reset, anchor('本课程模拟卷', `#exam/${course}/setup`, 'button')),
+    pool.length ? div('filter practice-jump', node('label', { for: 'question-jump' }, '复看指定题'), jump, skip) : ''));
+}
+
+function batchPage(course, token, routePosition) {
+  const cycle = practiceCycle(course);
+  const batch = cycle.batch;
+  if (!batch || batch.token !== token || batch.ids.some(id => !byId.has(id))) return coursePage(course, 'all');
+  const back = `#course/${course}/${batch.type}`;
+  if (routePosition === 'done') {
+    batch.done = true;
+    if (state.resume?.route?.startsWith(`#batch/${course}/${token}/`)) state.resume = null;
+    save();
+    const opened = batch.ids.filter(id => cycle.seen[id]).length;
+    const answered = batch.ids.filter(id => batch.attempts[id]?.submitted).length;
+    app.replaceChildren(panel(heading('本组完成'), paragraph(`${courses[course]} · 已打开 ${opened} / ${batch.ids.length} 题 · 已提交 ${answered} 题`),
+      div('actions', anchor('返回课程选下一组', back, 'button primary'), anchor('回到本组最后一题', batchRoute(course, batch, batch.ids.length), 'button'))));
+    return;
+  }
+  const index = Math.max(0, Math.min((Number.parseInt(routePosition, 10) || 1) - 1, batch.ids.length - 1));
+  const q = byId.get(batch.ids[index]);
+  batch.position = index + 1;
+  cycle.seen[q.id] = true;
+  const last = index === batch.ids.length - 1;
+  return questionPage(q, { mode: 'batch', key: q.id, attempts: batch.attempts, back, last,
+    previous: index > 0 ? batchRoute(course, batch, index) : '',
+    next: batchRoute(course, batch, last ? 'done' : index + 2), progress: `${index + 1} / ${batch.ids.length}` });
 }
 
 function wrongPage(course) {
+  wrongRun = null;
   const wrong = wrongQuestions();
   const filtered = wrong.filter(q => course === 'all' || q.course === course);
   const filter = node('select', { id: 'wrong-filter', 'aria-label': '筛选错题科目' });
@@ -298,9 +386,10 @@ function runPool(mode, filter) {
 }
 
 function questionPage(q, navigation) {
-  const isNew = attempt?.key !== navigation.key;
-  if (isNew) attempt = { key: navigation.key, submitted: false, grade: null, recorded: false };
+  const savedAttempts = navigation.attempts ?? pageAttempts;
+  const attempt = savedAttempts[navigation.key] ??= { submitted: false, grade: null, recorded: false };
   if (!['wrong', 'daily'].includes(navigation.mode)) {
+    if (navigation.mode !== 'batch') practiceCycle(q.course).seen[q.id] = true;
     state.resume = { route: location.hash, id: q.id };
     save();
   }
@@ -326,36 +415,43 @@ function questionPage(q, navigation) {
     const label = q.type === 'code' ? '我的代码' : '我的答案';
     editor = node('textarea', { id: 'answer', spellcheck: 'false', autocapitalize: 'off', autocorrect: 'off',
       autocomplete: 'off', class: q.type === 'code' ? 'code' : '' });
-    editor.value = state.drafts[q.id] ?? '';
+    editor.value = attempt.editorValue ?? state.drafts[q.id] ?? '';
     form.append(node('label', { for: 'answer' }, label), editor);
   }
   const value = () => editor ? editor.value.trim() : inputs.filter(input => input.checked).map(input => input.value).join('');
+  const previous = navigation.previous ? anchor('上一题', navigation.previous, 'button') : '';
   const next = navigation.next ? anchor(navigation.last ? '完成本组' : '下一题', navigation.next, 'button') : '';
   const submit = button('提交并查看答案', () => {
     if (attempt.submitted || !value()) return;
     attempt.value = value();
     attempt.submitted = true;
-    if (q.answer && answerOptions) grade(q, value() === q.answer);
+    if (q.answer && answerOptions) recordGrade(q, value() === q.answer, attempt);
     if (q.answer && q.type === 'blank') {
       const expected = normalized(q.answer);
       attempt.exact = Boolean(expected) && normalized(value()) === expected;
-      if (attempt.exact) grade(q, true);
+      if (attempt.exact) recordGrade(q, true, attempt);
     }
+    save();
     showAnswer();
   }, 'primary');
 
   function updateInput() {
     submit.disabled = !value() || attempt.submitted;
+  }
+  function storeInput() {
+    attempt.value = value();
     if (editor) {
+      attempt.editorValue = editor.value;
       state.drafts[q.id] = editor.value;
       if (q.id === 'web-code-1') {
         try { localStorage.setItem(legacyKey, editor.value); } catch { storageWarning(); }
       }
-      save();
     }
+    save();
+    updateInput();
   }
-  for (const input of inputs) input.addEventListener('change', updateInput);
-  if (editor) editor.addEventListener('input', updateInput);
+  for (const input of inputs) input.addEventListener('change', storeInput);
+  if (editor) editor.addEventListener('input', storeInput);
   updateInput();
 
   function showAnswer() {
@@ -374,8 +470,8 @@ function questionPage(q, navigation) {
     const response = q.answer ? (q.type === 'code' ? node('pre', {}, q.answer) : paragraph(label)) : paragraph('这道原题的参考答案需要核对。');
     const self = div('actions');
     if (q.type === 'blank' || !answerOptions || !q.answer) {
-      self.append(button('我答对了', () => { grade(q, true); showAnswer(); }),
-        button('需要重练', () => { grade(q, false); showAnswer(); }));
+      const evaluate = correct => { recordGrade(q, correct, attempt); save(); showAnswer(); };
+      self.append(button('我答对了', () => evaluate(true)), button('需要重练', () => evaluate(false)));
       for (const [index, action] of [...self.children].entries()) {
         action.setAttribute('aria-pressed', String(attempt.grade === (index === 0)));
       }
@@ -394,7 +490,7 @@ function questionPage(q, navigation) {
   }
 
   const figures = (q.figures ?? []).map((url, i) => node('img', { class: 'diagram', src: url, alt: `原题图 ${i + 1}` }));
-  const retry = button('本题重做', () => { attempt = null; render(); });
+  const retry = button('本题重做', () => { delete savedAttempts[navigation.key]; save(); render(); });
   const copy = q.type === 'code' ? button('复制我的代码', async () => {
     if (!editor.value.trim()) { actionStatus.textContent = '请先输入代码。'; return; }
     try {
@@ -411,7 +507,7 @@ function questionPage(q, navigation) {
   app.replaceChildren(panel(div('row', paragraph(where, 'meta'), paragraph(navigation.progress, 'meta')),
     heading(types[q.type]), paragraph(`${q.chapter ? `${q.chapter} · ` : ''}原题 ${q.num}`, 'question-id'),
     paragraph(q.prompt, 'question'), ...figures, form,
-    div('exercise-actions', submit, next, copy, retry), actionStatus, feedback, paragraph(source, 'source'),
+    div('exercise-actions', submit, previous, next, copy, retry), actionStatus, feedback, paragraph(source, 'source'),
     anchor('返回题目列表', navigation.back)));
   if (attempt.submitted) showAnswer();
 }
@@ -434,11 +530,6 @@ function recordGrade(q, correct, mark) {
   record.updated = Date.now();
   record.day = localDay();
   state.records[q.id] = record;
-}
-
-function grade(q, correct) {
-  recordGrade(q, correct, attempt);
-  save();
 }
 
 const examOrder = ['single', 'multi', 'judge', 'short', 'code'];
@@ -663,16 +754,22 @@ function render() {
   const [route = 'home', a, b = 'all', c] = location.hash.slice(1).split('/');
   const tab = route === 'exam' || route === 'progress' ? route : route === 'wrong' || a === 'wrong' || b === 'wrong' ? 'wrong' : 'home';
   updateTabs(tab);
-  if (route !== 'run' && route !== 'question') attempt = null;
   if (route === 'course' && Object.hasOwn(courses, a)) return coursePage(a, Object.hasOwn(types, b) ? b : 'all');
+  if (route === 'batch' && Object.hasOwn(courses, a)) return batchPage(a, b, c);
   if (route === 'wrong') return wrongPage(Object.hasOwn(courses, a) ? a : 'all');
   if (route === 'progress') return progressPage();
   if (route === 'exam') return examPage(a, b === 'setup');
   if (route === 'question' && byId.has(a) && b === 'wrong') {
-    const pool = runPool('wrong', c ?? 'all');
+    const filter = c ?? 'all';
+    if (wrongRun?.filter !== filter || !wrongRun.pool.some(item => item.id === a)) {
+      wrongRun = { filter, pool: runPool('wrong', filter), attempts: {} };
+    }
+    const pool = wrongRun.pool;
     const index = pool.findIndex(item => item.id === a);
-    return questionPage(byId.get(a), { mode: 'wrong', filter: c ?? 'all', pool, index, key: location.hash,
-      next: `#wrong/${c ?? 'all'}`, last: false, progress: '', back: `#wrong/${c ?? 'all'}` });
+    const href = item => `#question/${item.id}/wrong/${filter}`;
+    return questionPage(byId.get(a), { mode: 'wrong', filter, pool, index, key: a, attempts: wrongRun.attempts,
+      previous: index > 0 ? href(pool[index - 1]) : '', next: index >= 0 && pool[index + 1] ? href(pool[index + 1]) : `#wrong/${filter}`,
+      last: false, progress: '', back: `#wrong/${filter}` });
   }
   if (route === 'run' && (['daily', 'wrong'].includes(a) || Object.hasOwn(courses, a))) {
     const pool = runPool(a, b);
@@ -682,7 +779,9 @@ function render() {
     const back = a === 'wrong' ? `#wrong/${b}` : a === 'daily' ? '#home' : `#course/${a}/${b}`;
     if (a === 'wrong') return go(`#question/${q.id}/wrong/${b}`);
     const last = index === pool.length - 1;
-    return questionPage(q, { mode: a, filter: b, pool, index, key: location.hash,
+    const key = a === 'daily' ? `${localDay()}/${q.id}` : location.hash;
+    return questionPage(q, { mode: a, filter: b, pool, index, key,
+      previous: index > 0 ? `#run/${a}/${b}/${index}` : '',
       next: last ? back : `#run/${a}/${b}/${index + 2}`, last, progress: `${index + 1} / ${pool.length}`, back });
   }
   return home();
