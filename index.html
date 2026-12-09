@@ -69,6 +69,13 @@ img { max-width:100%; height:auto; display:block; object-fit:contain; background
 .option img { min-width:0; width:auto; margin:0; max-width:100%; }
 progress { width:100%; height:.65rem; accent-color:var(--green); }
 .source { margin:.65rem 0 0; font-size:.85rem; color:var(--muted); overflow-wrap:anywhere; }
+.exam-card { scroll-margin-top:.75rem; }
+.exam-card h2 { font-size:1.05rem; }
+.exam-options img { max-height:16rem; }
+.exam-score { margin:.15rem 0; color:var(--green); font-size:clamp(1.35rem,5vw,2rem); font-weight:750; }
+.exam-choices { margin-block:.45rem; }
+.exam-choices button[aria-pressed="true"] { background:var(--pale); border-color:var(--green); }
+.exam-summary { white-space:pre-line; }
 @media(max-width:540px) { .courses { grid-template-columns:1fr; } .hero-inner { align-items:flex-start; flex-direction:column; } }
 </style>
 </head>
@@ -77,6 +84,7 @@ progress { width:100%; height:.65rem; accent-color:var(--green); }
   <header><a class="brand" href="#home">期末复习</a><span>五门课题库</span></header>
   <nav class="tabs" aria-label="练习导航">
     <a href="#home" data-tab="home">学习首页</a>
+    <a href="#exam" data-tab="exam">模拟卷</a>
     <a href="#wrong" data-tab="wrong">错题本 <span id="wrong-count"></span></a>
     <a href="#progress" data-tab="progress">学习进度</a>
   </nav>
@@ -205,7 +213,8 @@ function home() {
   const dailyIndex = Math.max(0, today.findIndex(q => state.records[q.id]?.day !== localDay()));
   const hero = node('section', { class: 'panel hero' }, div('hero-inner',
     div('', heading('今天练习'), paragraph(`每日 12 题 · 今天已完成 ${done} / ${today.length}`, 'muted')),
-    div('actions', anchor(done ? '继续每日练习' : '开始每日练习', `#run/daily/all/${dailyIndex + 1}`, 'button primary'), continueLink)));
+    div('actions', anchor(done ? '继续每日练习' : '开始每日练习', `#run/daily/all/${dailyIndex + 1}`, 'button primary'),
+      anchor('刷模拟卷', '#exam', 'button'), continueLink)));
   const cards = Object.entries(courses).map(([course, name]) => {
     const { pool, attempted, typeNames } = courseSummary(course);
     return node('section', { class: 'panel course' }, node('h2', {}, name),
@@ -241,7 +250,8 @@ function coursePage(course, type) {
   const courseNote = course === 'se'
     ? paragraph('综合题可在手机上填写关键要素和关系，提交后核对文字要点和参考图。', 'muted') : '';
   app.replaceChildren(panel(heading(courses[course]), paragraph('选择题型，接着练习未做的题，或从下拉框跳到指定原题。', 'muted'), courseNote,
-    div('types', ...links), div('filter', node('label', { for: 'question-jump' }, '题目'), jump), start));
+    div('types', ...links), div('filter', node('label', { for: 'question-jump' }, '题目'), jump),
+    div('actions', start, anchor('本课程模拟卷', `#exam/${course}/setup`, 'button'))));
 }
 
 function wrongPage(course) {
@@ -404,31 +414,214 @@ function normalized(value) {
   return value.normalize('NFKC').toLowerCase().replace(/\(\s*\)/g, '').replace(/[\s,，、;；。]/g, '');
 }
 
-function grade(q, correct) {
+function recordGrade(q, correct, mark) {
   const record = state.records[q.id] ?? { tries: 0, misses: 0 };
-  if (!attempt.recorded) {
+  if (!mark.recorded) {
     record.tries += 1;
     if (!correct) record.misses += 1;
-    attempt.recorded = true;
-  } else if (attempt.grade !== correct) {
+    mark.recorded = true;
+  } else if (mark.grade !== correct) {
     record.misses = Math.max(0, record.misses + (correct ? -1 : 1));
   }
-  attempt.grade = correct;
+  mark.grade = correct;
   record.last = correct;
   record.updated = Date.now();
   record.day = localDay();
   state.records[q.id] = record;
+}
+
+function grade(q, correct) {
+  recordGrade(q, correct, attempt);
   save();
+}
+
+const examObjectiveOrder = ['single', 'multi', 'judge', 'single', 'multi', 'judge', 'single', 'judge', 'single', 'judge'];
+
+function examOptions(q) {
+  return q.type === 'judge' ? { T: '正确', F: '错误' } : q.options;
+}
+
+function makeExam(course, size, previous) {
+  const pool = dataset.questions.filter(q => q.answer && (course === 'all' || q.course === course));
+  const previousIds = new Set(previous?.ids ?? []);
+  const picked = new Set();
+  function draw(available) {
+    const fresh = available.filter(q => !previousIds.has(q.id));
+    const candidates = fresh.length ? fresh : available;
+    const item = candidates[Math.floor(Math.random() * candidates.length)];
+    picked.add(item.id);
+    return item;
+  }
+  const writtenTypes = ['short', 'code'].filter(type => pool.some(q => q.type === type));
+  const writtenType = writtenTypes[Math.floor(Math.random() * writtenTypes.length)];
+  const written = writtenType && draw(pool.filter(q => q.type === writtenType));
+  const objective = pool.filter(examOptions);
+  const paper = examObjectiveOrder.slice(0, size - Number(Boolean(written))).map(type => {
+    const available = objective.filter(q => !picked.has(q.id));
+    const matching = available.filter(q => q.type === type);
+    return draw(matching.length ? matching : available);
+  });
+  paper.sort((a, b) => examObjectiveOrder.indexOf(a.type) - examObjectiveOrder.indexOf(b.type));
+  if (written) paper.push(written);
+  return { course, size, ids: paper.map(q => q.id), answers: {}, marks: {}, submitted: false };
+}
+
+function examSetup(preferred) {
+  const previous = state.exam;
+  const course = node('select', { id: 'exam-course' }, node('option', { value: 'all' }, '五门课混合'),
+    ...Object.entries(courses).map(([key, name]) => node('option', { value: key }, name)));
+  course.value = Object.hasOwn(courses, preferred) ? preferred : previous?.course ?? 'all';
+  const count = node('select', { id: 'exam-size' }, ...[5, 6, 7, 8, 9, 10].map(n => node('option', { value: n }, `${n} 题`)));
+  count.value = String(previous?.size ?? 8);
+  const start = button('随机组卷', () => {
+    if (previous && !previous.submitted && Object.values(previous.answers).some(value => value.trim()) &&
+        !window.confirm('正在作答的这套卷会被替换。继续组新卷吗？')) return;
+    state.exam = makeExam(course.value, Number(count.value), previous);
+    save();
+    window.scrollTo(0, 0);
+    go('#exam');
+  }, 'primary');
+  const resume = previous && anchor(previous.submitted ? '查看上次成绩' : '继续上次模拟卷', '#exam', 'button');
+  app.replaceChildren(panel(heading('模拟卷'), paragraph('随机抽题，整卷提交后统一判分。单选、多选、判断在前，所选题库有简答或代码题时，末尾抽 1 道。'),
+    div('filter', node('label', { for: 'exam-course' }, '范围'), course,
+      node('label', { for: 'exam-size' }, '题量'), count),
+    paragraph('每题等分。多选须选对全部选项，主观题对照参考答案自评。', 'muted'), div('actions', start, resume || '')));
+}
+
+function examPage(preferred, setup) {
+  const paper = state.exam;
+  if (setup || !paper || paper.ids.some(id => !byId.has(id))) return examSetup(preferred);
+  const questions = paper.ids.map(id => byId.get(id));
+  const completed = () => questions.filter(q => paper.answers[q.id]?.trim()).length;
+  const status = paragraph('', 'muted');
+  status.setAttribute('role', 'status');
+  status.setAttribute('aria-live', 'polite');
+  const score = paragraph('', 'exam-score');
+  const summary = paragraph('', 'muted exam-summary');
+  const objective = questions.filter(examOptions);
+  const updateHeader = () => {
+    if (!paper.submitted) {
+      status.textContent = `已作答 ${completed()} / ${questions.length} 题`;
+      return;
+    }
+    const points = questions.reduce((sum, q) => sum + (paper.marks[q.id]?.points ?? 0), 0);
+    const autoPoints = objective.reduce((sum, q) => sum + paper.marks[q.id].points, 0);
+    const pending = questions.filter(q => !Object.hasOwn(paper.marks, q.id)).length;
+    const percentage = Math.round(1000 * points / questions.length) / 10;
+    score.textContent = pending ? `已评分 ${percentage} / 100 分` : `总分 ${percentage} / 100 分`;
+    summary.textContent = `客观题答对 ${autoPoints} / ${objective.length} 题 · 全卷得 ${points} / ${questions.length} 题分`;
+    status.textContent = pending ? `还有 ${pending} 道主观题待自评，总分将在自评后确定。` : '评分已完成，未得满分的题已加入错题本。';
+  };
+
+  const submit = () => {
+    if (paper.submitted) return;
+    const unanswered = questions.length - completed();
+    if (unanswered && !window.confirm(`还有 ${unanswered} 道题未作答，交卷后这些题计 0 分。确认交卷吗？`)) return;
+    for (const q of questions) {
+      const response = paper.answers[q.id]?.trim();
+      if (examOptions(q) || !response) {
+        const points = response === q.answer ? 1 : 0;
+        const mark = { points };
+        recordGrade(q, points === 1, mark);
+        paper.marks[q.id] = mark;
+      }
+    }
+    paper.submitted = true;
+    save();
+    window.scrollTo(0, 0);
+    render();
+    document.querySelector('#exam-title').focus({ preventScroll: true });
+  };
+
+  const cards = questions.map((q, index) => {
+    const title = node('h2', { id: `exam-question-${index + 1}` }, `${index + 1}. ${types[q.type]}`);
+    const prompt = paragraph(q.prompt, 'question');
+    const figure = (url, i) => node('img', { class: 'diagram', src: url, alt: `题图 ${i + 1}` });
+    const figures = (q.figures ?? []).map(figure);
+    const options = examOptions(q);
+    const selection = paper.answers[q.id] ?? '';
+    const controls = div('exam-options');
+    const storeAnswer = answer => {
+      paper.answers[q.id] = answer;
+      save();
+      updateHeader();
+    };
+    if (options) {
+      const field = node('fieldset', { 'aria-labelledby': title.id },
+        node('legend', { class: 'muted' }, q.type === 'multi' ? '可选多项' : '选择一项'));
+      const inputs = [];
+      for (const [key, text] of Object.entries(options)) {
+        const input = node('input', { type: q.type === 'multi' ? 'checkbox' : 'radio', name: q.id, value: key });
+        input.checked = selection.includes(key);
+        input.disabled = paper.submitted;
+        inputs.push(input);
+        const img = q.optionImages?.[key] ? node('img', { src: q.optionImages[key], alt: `选项 ${key} 图形` }) : text;
+        const option = node('label', { class: 'option' }, input, q.type === 'judge' ? '' : node('b', {}, `${key}.`), img);
+        if (paper.submitted && q.answer.includes(key)) option.classList.add('correct');
+        else if (paper.submitted && input.checked) option.classList.add('incorrect');
+        field.append(option);
+        input.addEventListener('change', () => storeAnswer(inputs.filter(e => e.checked).map(e => e.value).join('')));
+      }
+      controls.append(field);
+    } else {
+      const editor = node('textarea', { 'aria-label': `第 ${index + 1} 题作答`, spellcheck: 'false', autocapitalize: 'off', autocomplete: 'off', autocorrect: 'off', class: q.type === 'code' ? 'code' : '' });
+      editor.value = selection;
+      editor.readOnly = paper.submitted;
+      editor.addEventListener('input', () => storeAnswer(editor.value));
+      controls.append(editor);
+    }
+
+    const feedback = div('feedback');
+    feedback.hidden = !paper.submitted;
+    if (paper.submitted) {
+      const answerText = options ? [...q.answer].map(key => options[key] ? (q.type === 'judge' ? options[key] : `${key}. ${options[key]}`) : `${key}. 见选项图`).join('\n') : q.answer;
+      const result = paragraph('', 'muted');
+      const selfGrade = div('actions exam-choices');
+      const marks = [['满分', 1], ['半分', 0.5], ['0 分', 0]];
+      const updateResult = () => {
+        const points = paper.marks[q.id]?.points;
+        result.textContent = points === undefined ? '待自评' : `本题 ${points} / 1 题分${selection.trim() ? '' : ' · 未作答'}`;
+        [...selfGrade.children].forEach((control, i) => control.setAttribute('aria-pressed', String(points === marks[i][1])));
+      };
+      if (!options && selection.trim()) {
+        for (const [label, points] of marks) {
+          selfGrade.append(button(label, () => {
+            const mark = paper.marks[q.id] ?? {};
+            mark.points = points;
+            recordGrade(q, points === 1, mark);
+            paper.marks[q.id] = mark;
+            save();
+            updateResult();
+            updateHeader();
+            updateTabs('exam');
+          }));
+        }
+      }
+      feedback.append(result, node('h3', {}, '参考答案'), q.type === 'code' ? node('pre', {}, answerText) : paragraph(answerText),
+        ...(q.answerFigures ?? []).map(figure), q.explanation ? paragraph(q.explanation) : '', selfGrade);
+      updateResult();
+    }
+    return node('section', { class: 'panel exam-card' }, title, paragraph(courses[q.course], 'meta'), prompt, ...figures, controls, feedback);
+  });
+
+  const header = node('h1', { id: 'exam-title', tabindex: '-1' }, paper.submitted ? '模拟成绩' : '随机模拟卷');
+  const scope = paper.course === 'all' ? '五门课混合' : courses[paper.course];
+  const change = anchor(paper.submitted ? '再抽一套' : '组卷设置', `#exam/${paper.course}/setup`, 'button');
+  const topActions = paper.submitted ? div('actions', change, anchor('查看错题本', '#wrong', 'button')) : div('actions', change);
+  const end = !paper.submitted ? panel(button('交卷并评分', submit, 'primary')) : panel(anchor('再抽一套', `#exam/${paper.course}/setup`, 'button primary'));
+  app.replaceChildren(panel(header, paragraph(`${scope} · ${questions.length} 题`, 'meta'), paper.submitted ? score : '', summary, status, topActions), ...cards, end);
+  updateHeader();
 }
 
 function render() {
   const [route = 'home', a, b = 'all', c] = location.hash.slice(1).split('/');
-  const tab = route === 'progress' ? 'progress' : route === 'wrong' || a === 'wrong' || b === 'wrong' ? 'wrong' : 'home';
+  const tab = route === 'exam' || route === 'progress' ? route : route === 'wrong' || a === 'wrong' || b === 'wrong' ? 'wrong' : 'home';
   updateTabs(tab);
   if (route !== 'run' && route !== 'question') attempt = null;
   if (route === 'course' && Object.hasOwn(courses, a)) return coursePage(a, Object.hasOwn(types, b) ? b : 'all');
   if (route === 'wrong') return wrongPage(Object.hasOwn(courses, a) ? a : 'all');
   if (route === 'progress') return progressPage();
+  if (route === 'exam') return examPage(a, b === 'setup');
   if (route === 'question' && byId.has(a) && b === 'wrong') {
     const pool = runPool('wrong', c ?? 'all');
     const index = pool.findIndex(item => item.id === a);
