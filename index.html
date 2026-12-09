@@ -71,6 +71,12 @@ progress { width:100%; height:.65rem; accent-color:var(--green); }
 .source { margin:.65rem 0 0; font-size:.85rem; color:var(--muted); overflow-wrap:anywhere; }
 .exam-card { scroll-margin-top:.75rem; }
 .exam-card h2 { font-size:1.05rem; }
+.exam-counts { display:grid; grid-template-columns:repeat(auto-fit,minmax(8.25rem,1fr)); gap:.65rem; margin:.85rem 0; }
+.exam-count { display:grid; gap:.25rem; padding:.65rem; border:1px solid var(--line); border-radius:.6rem; }
+.exam-count label { font-weight:650; }
+.exam-count input { width:100%; min-height:44px; padding:.35rem .55rem; border:1px solid #72948a; border-radius:.4rem; color:var(--ink); background:#fff; }
+.exam-count input:disabled { background:var(--pale); }
+.exam-count p { margin:0; }
 .exam-options img { max-height:16rem; }
 .exam-score { margin:.15rem 0; color:var(--green); font-size:clamp(1.35rem,5vw,2rem); font-weight:750; }
 .exam-choices { margin-block:.45rem; }
@@ -435,57 +441,97 @@ function grade(q, correct) {
   save();
 }
 
-const examObjectiveOrder = ['single', 'multi', 'judge', 'single', 'multi', 'judge', 'single', 'judge', 'single', 'judge'];
+const examOrder = ['single', 'multi', 'judge', 'short', 'code'];
+const writtenLimit = 10;
 
 function examOptions(q) {
   return q.type === 'judge' ? { T: '正确', F: '错误' } : q.options;
 }
 
-function makeExam(course, size, previous) {
-  const pool = dataset.questions.filter(q => q.answer && (course === 'all' || q.course === course));
-  const previousIds = new Set(previous?.ids ?? []);
-  const picked = new Set();
-  function draw(available) {
-    const fresh = available.filter(q => !previousIds.has(q.id));
-    const candidates = fresh.length ? fresh : available;
-    const item = candidates[Math.floor(Math.random() * candidates.length)];
-    picked.add(item.id);
-    return item;
+function examPools(course) {
+  const pools = Object.fromEntries(examOrder.map(type => [type, []]));
+  for (const q of dataset.questions) {
+    if (q.answer && pools[q.type] && (course === 'all' || q.course === course)) pools[q.type].push(q);
   }
-  const writtenTypes = ['short', 'code'].filter(type => pool.some(q => q.type === type));
-  const writtenType = writtenTypes[Math.floor(Math.random() * writtenTypes.length)];
-  const written = writtenType && draw(pool.filter(q => q.type === writtenType));
-  const objective = pool.filter(examOptions);
-  const paper = examObjectiveOrder.slice(0, size - Number(Boolean(written))).map(type => {
-    const available = objective.filter(q => !picked.has(q.id));
-    const matching = available.filter(q => q.type === type);
-    return draw(matching.length ? matching : available);
+  return pools;
+}
+
+function defaultExamMix(pools) {
+  const mix = { single: 12, multi: 8, judge: 10, short: 1, code: 1 };
+  mix.single += Math.max(0, mix.multi - pools.multi.length);
+  if (!pools.code.length) mix.short = 2;
+  if (!pools.short.length) mix.code = 2;
+  return Object.fromEntries(examOrder.map(type => [type, Math.min(mix[type], pools[type].length)]));
+}
+
+function makeExam(course, mix, pools, previous) {
+  const previousIds = new Set(previous?.ids ?? []);
+  const ids = examOrder.flatMap(type => {
+    const fresh = pools[type].filter(q => !previousIds.has(q.id));
+    const repeats = pools[type].filter(q => previousIds.has(q.id));
+    const chosen = [];
+    for (let i = 0; i < mix[type]; i += 1) {
+      const pool = fresh.length ? fresh : repeats;
+      const index = Math.floor(Math.random() * pool.length);
+      chosen.push(pool.splice(index, 1)[0].id);
+    }
+    return chosen;
   });
-  paper.sort((a, b) => examObjectiveOrder.indexOf(a.type) - examObjectiveOrder.indexOf(b.type));
-  if (written) paper.push(written);
-  return { course, size, ids: paper.map(q => q.id), answers: {}, marks: {}, submitted: false };
+  return { course, mix, ids, answers: {}, marks: {}, submitted: false };
 }
 
 function examSetup(preferred) {
   const previous = state.exam;
   const course = node('select', { id: 'exam-course' }, node('option', { value: 'all' }, '五门课混合'),
     ...Object.entries(courses).map(([key, name]) => node('option', { value: key }, name)));
-  course.value = Object.hasOwn(courses, preferred) ? preferred : previous?.course ?? 'all';
-  const count = node('select', { id: 'exam-size' }, ...[5, 6, 7, 8, 9, 10].map(n => node('option', { value: n }, `${n} 题`)));
-  count.value = String(previous?.size ?? 8);
+  course.value = preferred === 'all' || Object.hasOwn(courses, preferred) ? preferred : previous?.course ?? 'all';
+  const counts = div('exam-counts');
+  const total = paragraph('', 'muted');
+  total.setAttribute('role', 'status');
+  let pools;
+  let fields;
+  let currentMix;
+  function checkMix() {
+    const mix = Object.fromEntries(examOrder.map(type => [type, Number(fields[type].value)]));
+    const invalid = examOrder.find(type => fields[type].value === '' || !Number.isInteger(mix[type]) || mix[type] < 0 || mix[type] > pools[type].length);
+    const written = mix.short + mix.code;
+    const number = examOrder.reduce((sum, type) => sum + mix[type], 0);
+    const issue = invalid ? `${types[invalid]}请填写 0 至 ${pools[invalid].length} 之间的整数。` :
+      written > writtenLimit ? `简答和代码合计最多 ${writtenLimit} 题。` : number < 1 ? '至少选择 1 道题。' : '';
+    total.textContent = issue || `本卷共 ${number} 题 · 客观题 ${number - written} 题 · 简答和代码 ${written} 题`;
+    start.disabled = Boolean(issue);
+    currentMix = mix;
+  }
+  function showCounts() {
+    pools = examPools(course.value);
+    const initial = course.value === previous?.course && previous.mix ? previous.mix : defaultExamMix(pools);
+    fields = {};
+    counts.replaceChildren(...examOrder.map(type => {
+      const input = node('input', { id: `exam-count-${type}`, type: 'number', min: '0', max: pools[type].length, step: '1', inputmode: 'numeric', 'aria-describedby': `exam-available-${type}` });
+      input.value = String(Math.min(initial[type], pools[type].length));
+      input.disabled = pools[type].length === 0;
+      input.addEventListener('input', checkMix);
+      fields[type] = input;
+      const available = paragraph(pools[type].length ? `可抽 ${pools[type].length} 题` : '本范围无此题型', 'meta');
+      available.id = `exam-available-${type}`;
+      return div('exam-count', node('label', { for: input.id }, types[type]), input, available);
+    }));
+    checkMix();
+  }
   const start = button('随机组卷', () => {
     if (previous && !previous.submitted && Object.values(previous.answers).some(value => value.trim()) &&
         !window.confirm('正在作答的这套卷会被替换。继续组新卷吗？')) return;
-    state.exam = makeExam(course.value, Number(count.value), previous);
+    state.exam = makeExam(course.value, currentMix, pools, previous);
     save();
     window.scrollTo(0, 0);
     go('#exam');
   }, 'primary');
+  course.addEventListener('change', showCounts);
+  showCounts();
   const resume = previous && anchor(previous.submitted ? '查看上次成绩' : '继续上次模拟卷', '#exam', 'button');
-  app.replaceChildren(panel(heading('模拟卷'), paragraph('随机抽题，整卷提交后统一判分。单选、多选、判断在前，所选题库有简答或代码题时，末尾抽 1 道。'),
-    div('filter', node('label', { for: 'exam-course' }, '范围'), course,
-      node('label', { for: 'exam-size' }, '题量'), count),
-    paragraph('每题等分。多选须选对全部选项，主观题对照参考答案自评。', 'muted'), div('actions', start, resume || '')));
+  app.replaceChildren(panel(heading('模拟卷'), paragraph('按题型随机抽题。卷面依次为单选、多选、判断、简答、代码。简答和代码合计最多 10 题。'),
+    div('filter', node('label', { for: 'exam-course' }, '范围'), course), counts, total,
+    paragraph('交卷后统一判分。每题等分，多选须选对全部选项，主观题对照参考答案自评。', 'muted'), div('actions', start, resume || '')));
 }
 
 function examPage(preferred, setup) {
