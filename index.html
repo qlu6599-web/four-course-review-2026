@@ -230,6 +230,20 @@ function unseenQuestions(pool, cycle) {
   });
 }
 
+function clearQuestionDraft(id) {
+  delete state.drafts[id];
+  if (id === 'web-code-1') {
+    try { localStorage.removeItem(legacyKey); } catch { storageWarning(); }
+  }
+}
+
+function clearCourseAnswers(course, pool) {
+  for (const q of pool) clearQuestionDraft(q.id);
+  for (const key of Object.keys(pageAttempts)) {
+    if (key.startsWith(`#run/${course}/`) || pool.some(q => key.endsWith(`/${q.id}`))) delete pageAttempts[key];
+  }
+}
+
 function batchRoute(course, batch, position = batch.position) {
   return `#batch/${course}/${batch.token}/${position}`;
 }
@@ -298,7 +312,8 @@ function coursePage(course, type) {
     startBatch(course, type, Number(size.value), pool, cycle);
   }, active ? '' : 'primary');
   const reset = button('重新开始', () => {
-    if (!window.confirm(`重置「${courses[course]}」的分组去重记录，并从第一组开始？错题本和累计成绩会保留。`)) return;
+    if (!window.confirm(`重置「${courses[course]}」的作答草稿和分组去重记录，并从第一组开始？错题本和累计成绩会保留。`)) return;
+    clearCourseAnswers(course, all);
     const newCycle = { seen: {}, size: Number(size.value), resetAt: Date.now() };
     state.practice[course] = newCycle;
     startBatch(course, type, newCycle.size, pool, newCycle);
@@ -391,6 +406,7 @@ function runPool(mode, filter) {
 
 function questionPage(q, navigation) {
   const savedAttempts = navigation.attempts ?? pageAttempts;
+  const useSharedDraft = navigation.mode !== 'batch' && navigation.mode !== 'wrong';
   const attempt = savedAttempts[navigation.key] ??= { submitted: false, grade: null, recorded: false };
   if (!['wrong', 'daily'].includes(navigation.mode)) {
     if (navigation.mode !== 'batch') practiceCycle(q.course).seen[q.id] = true;
@@ -407,7 +423,7 @@ function questionPage(q, navigation) {
   let editor;
   if (answerOptions) {
     for (const [key, value] of Object.entries(answerOptions)) {
-      const control = node('input', { type: q.type === 'multi' ? 'checkbox' : 'radio', name: 'choice', value: key });
+      const control = node('input', { type: q.type === 'multi' ? 'checkbox' : 'radio', name: 'choice', value: key, autocomplete: 'off' });
       control.checked = attempt.value?.includes(key) ?? false;
       const content = q.optionImages?.[key]
         ? diagramImage(q.optionImages[key], `选项 ${key} 的 UML 图形`, '')
@@ -419,7 +435,7 @@ function questionPage(q, navigation) {
     const label = q.type === 'code' ? '我的代码' : '我的答案';
     editor = node('textarea', { id: 'answer', spellcheck: 'false', autocapitalize: 'off', autocorrect: 'off',
       autocomplete: 'off', class: q.type === 'code' ? 'code' : '' });
-    editor.value = attempt.editorValue ?? state.drafts[q.id] ?? '';
+    editor.value = attempt.editorValue ?? (useSharedDraft ? state.drafts[q.id] ?? '' : '');
     form.append(node('label', { for: 'answer' }, label), editor);
   }
   const value = () => editor ? editor.value.trim() : inputs.filter(input => input.checked).map(input => input.value).join('');
@@ -446,9 +462,11 @@ function questionPage(q, navigation) {
     attempt.value = value();
     if (editor) {
       attempt.editorValue = editor.value;
-      state.drafts[q.id] = editor.value;
-      if (q.id === 'web-code-1') {
-        try { localStorage.setItem(legacyKey, editor.value); } catch { storageWarning(); }
+      if (useSharedDraft) {
+        state.drafts[q.id] = editor.value;
+        if (q.id === 'web-code-1') {
+          try { localStorage.setItem(legacyKey, editor.value); } catch { storageWarning(); }
+        }
       }
     }
     save();
@@ -494,7 +512,12 @@ function questionPage(q, navigation) {
   }
 
   const figures = (q.figures ?? []).map((url, i) => diagramImage(url, `原题图 ${i + 1}`));
-  const retry = button('本题重做', () => { delete savedAttempts[navigation.key]; save(); render(); });
+  const retry = button('本题重做', () => {
+    savedAttempts[navigation.key] = { submitted: false, grade: null, recorded: false, editorValue: '' };
+    if (useSharedDraft && editor) clearQuestionDraft(q.id);
+    save();
+    render();
+  });
   const copy = q.type === 'code' ? button('复制我的代码', async () => {
     if (!editor.value.trim()) { actionStatus.textContent = '请先输入代码。'; return; }
     try {
